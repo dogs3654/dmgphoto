@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<!-- 보안: 이 앱 자신의 파일만 읽는다. 외부 주소 접속·외부 스크립트·폼 전송·플러그인 전부 차단 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f4e79">
+<title>손상사진</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <button id="back" class="hdr-btn" type="button" hidden aria-label="뒤로">‹</button>
+  <h1 id="title">손상사진</h1>
+</header>
+<main id="view"></main>
+<div id="toast" hidden></div>
+<div id="viewer" hidden><img id="viewerImg" alt=""></div>
+<input type="file" id="pickPkg" accept=".json,application/json,text/plain" hidden>
+<input type="file" id="pickCam" accept="image/*" capture="environment" hidden>
+<input type="file" id="pickGal" accept="image/*" multiple hidden>
+<script src="core.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
