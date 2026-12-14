@@ -2,7 +2,7 @@
 /* 손상사진 앱 — 기본 기능(저장소 · 망도 자료 읽기 · 사진 줄이기 · ZIP 만들기)
    외부 라이브러리 없음. 인터넷으로 아무것도 보내지 않는다. */
 
-const APP_VER = '1.0.0';
+const APP_VER = '1.1.0';
 
 /* ---------- 화면 요소 만들기 ----------
    글자는 항상 textContent 로 넣는다. 망도 파일 안의 글자가 코드로 실행될 수 없다. */
@@ -30,18 +30,29 @@ let DB = null;
 
 function openDB() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open('dmgphoto', 1);
-    r.onupgradeneeded = () => {
+    const r = indexedDB.open('dmgphoto', 2);
+    r.onupgradeneeded = ev => {
       const d = r.result;
-      d.createObjectStore('fac', { keyPath: 'id' });                       // 교량별 망도 자료
-      const p = d.createObjectStore('photo', { keyPath: 'id', autoIncrement: true });
-      p.createIndex('fac', 'fac');                                          // 사진
-      const x = d.createObjectStore('extra', { keyPath: 'id' });            // 망도에 없는 신규 손상
-      x.createIndex('fac', 'fac');
-      const n = d.createObjectStore('note', { keyPath: 'id' });             // 현장 메모
-      n.createIndex('fac', 'fac');
+      if (ev.oldVersion < 1) {
+        d.createObjectStore('fac', { keyPath: 'id' });                       // 교량별 망도 자료
+        const p = d.createObjectStore('photo', { keyPath: 'id', autoIncrement: true });
+        p.createIndex('fac', 'fac');                                          // 사진
+        const x = d.createObjectStore('extra', { keyPath: 'id' });            // 망도에 없는 신규 손상
+        x.createIndex('fac', 'fac');
+        const n = d.createObjectStore('note', { keyPath: 'id' });             // 현장 메모
+        n.createIndex('fac', 'fac');
+      }
+      if (ev.oldVersion < 2) {
+        const g = d.createObjectStore('img', { keyPath: 'id' });              // 도면 그림
+        g.createIndex('fac', 'fac');
+      }
     };
-    r.onsuccess = () => { DB = r.result; res(DB); };
+    r.onblocked = () => alert('앱이 다른 창에서도 열려 있습니다. 다른 창을 닫으면 계속됩니다.');
+    r.onsuccess = () => {
+      DB = r.result;
+      DB.onversionchange = () => { DB.close(); location.reload(); };   // 새 버전이 열리면 옛 창은 비켜줌
+      res(DB);
+    };
     r.onerror = () => rej(r.error);
   });
 }
@@ -79,11 +90,37 @@ function parsePackage(text) {
   const name = s(o.facility, 40).trim();
   if (!name) throw new Error('시설물 이름이 없습니다');
 
-  const drawings = o.drawings.map(d => ({
-    no: s(d.no, 20), title: s(d.title), member: s(d.member, 40), span: s(d.span, 20),
-  }));
-  for (const d of drawings)
-    if (!SAFE_NO.test(d.no)) throw new Error('도면번호 형식 이상: ' + d.no);
+  const SAFE_KEY = /^[0-9A-Za-z가-힣_-]{1,41}$/;
+  const drawings = o.drawings.map(d => {
+    const x = { no: s(d.no, 20), title: s(d.title), member: s(d.member, 40), span: s(d.span, 20), img: s(d.img, 20), marks: [] };
+    if (!SAFE_NO.test(x.no)) throw new Error('도면번호 형식 이상: ' + x.no);
+    if (x.img && !SAFE_NO.test(x.img)) throw new Error('그림 번호 형식 이상: ' + x.img);
+    if (Array.isArray(d.marks)) {
+      for (const m of d.marks.slice(0, 2000)) {
+        const u = Number(m[0]), v = Number(m[1]), k = s(m[2], 41);
+        if (u >= 0 && u <= 1 && v >= 0 && v <= 1 && SAFE_KEY.test(k)) x.marks.push([u, v, k]);
+      }
+    }
+    return x;
+  });
+
+  // 도면 그림: JPEG 만 받는다(파일 머리 FF D8 확인)
+  const images = {};
+  if (o.images && typeof o.images === 'object') {
+    for (const [id, im] of Object.entries(o.images)) {
+      if (!SAFE_NO.test(id) || !im || typeof im.jpg !== 'string') throw new Error('도면 그림 형식 이상');
+      let bin;
+      try { bin = atob(im.jpg); } catch (e) { throw new Error('도면 그림 형식 이상: ' + id); }
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      if (u8[0] !== 0xFF || u8[1] !== 0xD8) throw new Error('도면 그림이 JPEG 가 아닙니다: ' + id);
+      images[id] = { w: Math.max(1, Number(im.w) || 1), h: Math.max(1, Number(im.h) || 1), blob: new Blob([u8], { type: 'image/jpeg' }) };
+    }
+  }
+  for (const d of drawings) {
+    if (d.img && !images[d.img]) { d.img = ''; d.marks = []; }
+    if (d.img) { d.iw = images[d.img].w; d.ih = images[d.img].h; }
+  }
 
   const seen = new Set();
   const damages = o.damages.map(d => {
@@ -101,8 +138,11 @@ function parsePackage(text) {
   if (damages.length > 20000) throw new Error('손상 행이 너무 많습니다');
 
   return {
-    id: name, name, source: s(o.source), md5: s(o.source_md5, 40), made: s(o.made, 40),
-    drawings, damages, loadedAt: Date.now(),
+    fac: {
+      id: name, name, source: s(o.source), md5: s(o.source_md5, 40), made: s(o.made, 40),
+      drawings, damages, loadedAt: Date.now(),
+    },
+    images,
   };
 }
 

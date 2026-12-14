@@ -138,15 +138,20 @@ async function importPackage() {
   const files = await pick(pickPkg);
   if (!files.length) return;
   try {
-    if (files[0].size > 30 * 1048576) throw new Error('파일이 너무 큽니다');
-    const fac = parsePackage(await readText(files[0]));
+    if (files[0].size > 80 * 1048576) throw new Error('파일이 너무 큽니다');
+    toast('망도 자료 읽는 중 …', 0);
+    const { fac, images } = parsePackage(await readText(files[0]));
     const old = await dbGet('fac', fac.id);
     if (old) {
-      if (!confirm(`「${fac.name}」 자료가 이미 있습니다.\n새 망도로 바꿀까요? (찍은 사진·메모는 그대로 남습니다)`)) return;
+      if (!confirm(`「${fac.name}」 자료가 이미 있습니다.\n새 망도로 바꿀까요? (찍은 사진·메모는 그대로 남습니다)`)) { toastEl.hidden = true; return; }
       fac.lastExportId = old.lastExportId || 0;
     }
+    for (const g of await dbIdx('img', 'fac', fac.id)) await dbDel('img', g.id);
+    for (const [id, im] of Object.entries(images))
+      await dbPut('img', { id: fac.id + '|' + id, fac: fac.id, w: im.w, h: im.h, blob: im.blob });
     await dbPut('fac', fac);
-    toast(`${fac.name} — 손상 ${fac.damages.length}건을 불러왔습니다`);
+    const nImg = Object.keys(images).length;
+    toast(`${fac.name} — 손상 ${fac.damages.length}건` + (nImg ? ` · 도면 그림 ${nImg}장` : '') + '을 불러왔습니다');
     go('#/f/' + enc(fac.id));
   } catch (e) {
     alert('불러오기 실패: ' + e.message);
@@ -232,6 +237,7 @@ async function deleteFacility(fac) {
   for (const p of photos) await dbDel('photo', p.id);
   for (const x of await facExtras(fac.id)) await dbDel('extra', x.id);
   for (const n of await facNotes(fac.id)) await dbDel('note', n.id);
+  for (const g of await dbIdx('img', 'fac', fac.id)) await dbDel('img', g.id);
   await dbDel('fac', fac.id);
   toast('지웠습니다');
   go('#/');
@@ -252,6 +258,34 @@ async function viewDrawing(fac, no) {
   const orphanKeys = [...new Set(photos.filter(p => p.d === no && !known.has(p.key)).map(p => p.key))];
 
   const list = h('div', { class: 'list' });
+
+  // 도면 그림이 있으면 「그림 / 목록」 탭
+  let mapBox = null;
+  if (dw.img) {
+    const g = await dbGet('img', fac.id + '|' + dw.img);
+    if (g) {
+      const stMap = new Map(fac.damages.map(d => [d.key, d.st]));
+      mapBox = drawingMap(fac, dw, objUrl(g.blob), g.w, g.h, cm, stMap);
+    }
+  }
+  if (mapBox) {
+    let mode = sessionStorage.getItem('dmode') || 'map';
+    const bMap = h('button', { type: 'button', text: '도면 그림' });
+    const bList = h('button', { type: 'button', text: '목록' });
+    const listWrap = h('div');
+    const apply = () => {
+      mapBox.hidden = mode !== 'map'; listWrap.hidden = mode === 'map';
+      bMap.className = mode === 'map' ? 'on' : ''; bList.className = mode === 'map' ? '' : 'on';
+      sessionStorage.setItem('dmode', mode);
+      if (mode === 'map') mapBox.fit();
+    };
+    bMap.addEventListener('click', () => { mode = 'map'; apply(); });
+    bList.addEventListener('click', () => { mode = 'list'; apply(); });
+    view.replaceChildren(h('div', { class: 'seg' }, bMap, bList), mapBox, listWrap);
+    listWrap.append(list, h('button', { class: 'btn', type: 'button', onclick: () => addExtra(fac, no), text: '+ 망도에 없는 신규 손상 추가' }));
+    requestAnimationFrame(apply);
+  }
+
   ds.forEach(d => list.append(damageRow(fac, d, cm.get(d.key) || 0)));
   if (xs.length) {
     list.append(h('h2', { text: '현장에서 추가한 신규 손상' }));
@@ -262,8 +296,121 @@ async function viewDrawing(fac, no) {
     orphanKeys.forEach(k => list.append(damageRow(fac,
       { key: k, d: no, n: '', loc: '', txt: '망도가 바뀌어 이 번호가 없어졌습니다', size: '', st: '' }, cm.get(k))));
   }
-  view.replaceChildren(list,
-    h('button', { class: 'btn', type: 'button', onclick: () => addExtra(fac, no), text: '+ 망도에 없는 신규 손상 추가' }));
+  if (!mapBox) {
+    view.replaceChildren(list,
+      h('button', { class: 'btn', type: 'button', onclick: () => addExtra(fac, no), text: '+ 망도에 없는 신규 손상 추가' }));
+  }
+}
+
+/* ---------- 도면 그림: 두 손가락 확대 · 한 손가락 이동 · 번호 누르면 그 손상으로 ---------- */
+const mapState = new Map();     // 도면별 확대·위치 기억(뒤로 오면 그대로)
+
+function drawingMap(fac, dw, src, iw, ih, cm, stMap) {
+  const box = h('div', { class: 'mapbox' });
+  const wrap = h('div', { class: 'map' });
+  const stage = h('div', { class: 'stage' });
+  const img = h('img', { src, alt: '', draggable: 'false' });
+  img.style.width = iw + 'px'; img.style.height = ih + 'px';
+  stage.style.width = iw + 'px'; stage.style.height = ih + 'px';
+  stage.append(img);
+  for (const [u, v, key] of dw.marks) {
+    const n = cm.get(key) || 0;
+    const st = stMap.get(key);
+    const cls = 'mk ' + (n ? 'done' : st === '보수' || st === '전차오기' ? 'gray' : 'todo');
+    const label = key.slice(key.lastIndexOf('-') + 1);
+    const b = h('div', { class: cls, 'data-key': key, text: label });
+    b.style.left = (u * iw) + 'px'; b.style.top = (v * ih) + 'px';
+    stage.append(b);
+  }
+  wrap.append(stage);
+
+  const sk = fac.id + '|' + dw.no;
+  let s = 1, tx = 0, ty = 0, fitS = 1;
+  const apply = () => {
+    stage.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+    stage.style.setProperty('--inv', String(1 / s));
+    mapState.set(sk, { s, tx, ty });
+  };
+  const clamp = () => {
+    const W = wrap.clientWidth, H = wrap.clientHeight;
+    s = Math.min(Math.max(s, fitS * 0.9), Math.max(fitS * 12, 3));
+    const w = iw * s, hh = ih * s, m = 60;
+    tx = w + 2 * m < W ? (W - w) / 2 : Math.min(m, Math.max(W - w - m, tx));
+    ty = hh + 2 * m < H ? (H - hh) / 2 : Math.min(m, Math.max(H - hh - m, ty));
+  };
+  const zoomAt = (k, cx, cy) => {
+    const r = wrap.getBoundingClientRect();
+    const x = cx - r.left, y = cy - r.top;
+    const ns = Math.min(Math.max(s * k, fitS * 0.9), Math.max(fitS * 12, 3));
+    tx = x - (x - tx) * (ns / s); ty = y - (y - ty) * (ns / s); s = ns;
+    clamp(); apply();
+  };
+  box.fit = () => {
+    const W = wrap.clientWidth, H = wrap.clientHeight;
+    if (!W || !H) return;
+    fitS = Math.min(W / iw, H / ih);
+    const saved = mapState.get(sk);
+    if (saved) { s = saved.s; tx = saved.tx; ty = saved.ty; } else { s = fitS; tx = (W - iw * s) / 2; ty = (H - ih * s) / 2; }
+    clamp(); apply();
+  };
+
+  const pts = new Map();
+  let moved = 0, lastTap = 0, lastX = 0, lastY = 0;
+  wrap.addEventListener('pointerdown', e => {
+    wrap.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 1) moved = 0;
+  });
+  wrap.addEventListener('pointermove', e => {
+    const p = pts.get(e.pointerId);
+    if (!p) return;
+    const np = { x: e.clientX, y: e.clientY };
+    if (pts.size === 1) {
+      tx += np.x - p.x; ty += np.y - p.y;
+      moved += Math.abs(np.x - p.x) + Math.abs(np.y - p.y);
+      pts.set(e.pointerId, np);
+      clamp(); apply();
+    } else if (pts.size === 2) {
+      const other = [...pts.entries()].find(([id]) => id !== e.pointerId)[1];
+      const d0 = Math.hypot(p.x - other.x, p.y - other.y) || 1;
+      const d1 = Math.hypot(np.x - other.x, np.y - other.y) || 1;
+      const m0 = { x: (p.x + other.x) / 2, y: (p.y + other.y) / 2 };
+      const m1 = { x: (np.x + other.x) / 2, y: (np.y + other.y) / 2 };
+      tx += m1.x - m0.x; ty += m1.y - m0.y;
+      pts.set(e.pointerId, np);
+      moved += 100;
+      zoomAt(d1 / d0, m1.x, m1.y);
+    }
+  });
+  const end = e => {
+    if (!pts.has(e.pointerId)) return;
+    pts.delete(e.pointerId);
+    if (pts.size || moved > 12) return;
+    // 누르기: 번호 위면 그 손상으로, 빈 곳 두 번 누르면 확대
+    const t = document.elementFromPoint(e.clientX, e.clientY);
+    const mk = t && t.closest ? t.closest('.mk') : null;
+    if (mk) { go('#/f/' + enc(fac.id) + '/k/' + enc(mk.getAttribute('data-key'))); return; }
+    const now = Date.now();
+    if (now - lastTap < 350 && Math.hypot(e.clientX - lastX, e.clientY - lastY) < 40) { zoomAt(2.5, e.clientX, e.clientY); lastTap = 0; }
+    else { lastTap = now; lastX = e.clientX; lastY = e.clientY; }
+  };
+  wrap.addEventListener('pointerup', end);
+  wrap.addEventListener('pointercancel', e => pts.delete(e.pointerId));
+  wrap.addEventListener('wheel', e => { e.preventDefault(); zoomAt(e.deltaY < 0 ? 1.25 : 0.8, e.clientX, e.clientY); }, { passive: false });
+
+  const zc = k => { const r = wrap.getBoundingClientRect(); zoomAt(k, r.left + r.width / 2, r.top + r.height / 2); };
+  const tools = h('div', { class: 'maptools' },
+    h('button', { type: 'button', text: '＋', onclick: () => zc(1.6) }),
+    h('button', { type: 'button', text: '－', onclick: () => zc(1 / 1.6) }),
+    h('button', { type: 'button', text: '전체', onclick: () => { mapState.delete(sk); box.fit(); } }));
+  const marked = new Set(dw.marks.map(m => m[2]));
+  const nDone = [...marked].filter(k => cm.get(k)).length;
+  box.append(wrap, tools,
+    h('div', { class: 'maplegend' },
+      h('span', { class: 'dot todo' }), '미촬영 ',
+      h('span', { class: 'dot done' }), '촬영함 ',
+      h('span', { class: 'muted', text: ` · 이 그림 ${nDone}/${marked.size} · 두 손가락 확대, 번호를 누르면 촬영` })));
+  return box;
 }
 
 async function addExtra(fac, no) {
@@ -307,6 +454,14 @@ async function viewDamage(fac, key) {
       fld('규모', 'size', '예: 폭 0.2㎜, 1.2×0.5m')));
   } else {
     parts.push(h('div', { class: 'info warnbox', text: '새 망도에 이 번호가 없습니다. 사진을 다른 번호로 옮기려면 사진을 지우고 맞는 번호에서 다시 찍으세요.' }));
+  }
+
+  // 도면에서 이 손상 자리(작은 그림)
+  const locDw = fac.drawings.find(x => x.no === dwgNo && x.marks.some(m => m[2] === key)) ||
+    fac.drawings.find(x => x.marks.some(m => m[2] === key));
+  if (locDw && locDw.img) {
+    const g = await dbGet('img', fac.id + '|' + locDw.img);
+    if (g) parts.push(miniMap(fac, locDw, key, objUrl(g.blob), g.w, g.h));
   }
 
   const camBtn = h('button', { class: 'btn primary big', type: 'button', text: '📷 촬영' });
@@ -360,6 +515,26 @@ async function viewDamage(fac, key) {
     }));
   }
   view.replaceChildren(...parts);
+}
+
+function miniMap(fac, dw, key, src, iw, ih) {
+  const ms = dw.marks.filter(m => m[2] === key);
+  const box = h('a', { class: 'mini', href: '#/f/' + enc(fac.id) + '/d/' + enc(dw.no) });
+  const img = h('img', { src, alt: '' });
+  box.append(img);
+  const rings = ms.map(() => { const r = h('i', { class: 'ring' }); box.append(r); return r; });
+  box.append(h('span', { class: 'mini-cap', text: `도면 ${dw.no}에서 위치 (누르면 도면 그림)` }));
+  requestAnimationFrame(() => {
+    const cw = box.clientWidth, ch = box.clientHeight;
+    if (!cw) return;
+    const sc = cw * 3 / iw;
+    const [u, v] = ms[0];
+    const left = cw / 2 - u * iw * sc, top = ch / 2 - v * ih * sc;
+    img.style.width = (iw * sc) + 'px';
+    img.style.left = left + 'px'; img.style.top = top + 'px';
+    ms.forEach((m, i) => { rings[i].style.left = (left + m[0] * iw * sc) + 'px'; rings[i].style.top = (top + m[1] * ih * sc) + 'px'; });
+  });
+  return box;
 }
 
 async function addPhotos(fac, key, dwgNo, files) {

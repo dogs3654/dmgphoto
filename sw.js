@@ -2,7 +2,7 @@
 /* 오프라인 저장: 앱 자신의 파일만 휴대폰에 보관한다.
    다른 주소로 가는 요청은 건드리지 않고, 이 파일이 밖에서 무엇을 받아 오지도 않는다.
    앱을 고치면 아래 VER 숫자를 올린다 → 다음에 와이파이에서 열 때 새 판으로 바뀐다. */
-const VER = 'dmgphoto-1.0.0';
+const VER = 'dmgphoto-1.1.0';
 const FILES = ['./', './index.html', './core.js', './app.js', './style.css',
   './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
